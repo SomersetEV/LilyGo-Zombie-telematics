@@ -1,5 +1,14 @@
 #pragma once
 #include <stdint.h>
+#include "esp_timer.h"
+
+// Millisecond timestamp used for all log timestamps. Based on esp_timer (1 µs
+// hardware timer) rather than the FreeRTOS tick, which at CONFIG_FREERTOS_HZ=100
+// only advances every 10 ms — every frame in a 10 ms window shared one stamp.
+static inline uint32_t vs_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 /*
  * vehicle_state.h

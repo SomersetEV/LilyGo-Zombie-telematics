@@ -40,7 +40,9 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -97,6 +99,7 @@ static volatile uint32_t s_connect_time_ms      = 0;
 typedef struct {
     char     text[CMD_MAX_LEN];
     uint16_t len;
+    uint32_t rx_tick_ms;   // vs_now_ms() when the write arrived (for TIME accuracy)
 } ble_cmd_t;
 
 // ── Notification helper ──────────────────────────────────────────────────────
@@ -306,22 +309,51 @@ static void handle_done_command(uint32_t session_id)
     ESP_LOGI(TAG, "DONE %04lu acknowledged", session_id);
 }
 
-static void handle_time_command(uint32_t unix_epoch)
+static void handle_time_command(const char *arg, uint32_t rx_tick_ms)
 {
     /*
-     * Phone sends current Unix timestamp on connect.
-     * We store (unix_epoch - tick_ms/1000) as a soft RTC offset.
-     * All subsequent log records can be timestamped: unix = offset + tick_ms/1000
-     * Persists only in RAM — resets on next power cycle until phone reconnects.
+     * Phone sends the current Unix time on connect. Accepted forms:
+     *   TIME 1793812345        seconds      (current Telematics app)
+     *   TIME 1793812345.678    seconds.fraction
+     *   TIME 1793812345678     milliseconds (anything > 1e11)
+     *
+     * sd_logger_set_wall_clock() validates it, sets the ESP32 system clock (so
+     * FAT file dates are right and the time survives a soft reboot) and
+     * switches the raw CAN log to unix-millisecond timestamps.
+     *
+     * rx_tick_ms is when the BLE write arrived, not when it was dequeued, so
+     * time spent waiting behind a slow GET doesn't become clock error.
      */
-    vehicle_state_t *state = vehicle_state_get();
-    uint32_t current_tick_ms = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());
-    state->latest.unix_offset = (int32_t)unix_epoch
-                              - (int32_t)(current_tick_ms / 1000);
+    if (*arg < '0' || *arg > '9') {               // rejects '-', '+', spaces, empty
+        nus_notify_str("ERR bad_time\n");
+        return;
+    }
+    char *end = NULL;
+    unsigned long long whole = strtoull(arg, &end, 10);
+    uint64_t unix_ms;
+    if (whole > 100000000000ULL) {
+        unix_ms = whole;                          // already milliseconds
+    } else if (*end == '.') {                     // fractional seconds
+        unix_ms = (uint64_t)whole * 1000u;
+        uint32_t scale = 100;
+        for (const char *p = end + 1; *p >= '0' && *p <= '9' && scale; p++) {
+            unix_ms += (uint64_t)(*p - '0') * scale;
+            scale /= 10;
+        }
+    } else {
+        // Whole seconds, truncated by the phone: the real time is somewhere in
+        // [s, s+1), so centre it to halve the worst-case error (±0.5 s).
+        unix_ms = (uint64_t)whole * 1000u + 500u;
+    }
+
+    if (!sd_logger_set_wall_clock(rx_tick_ms, unix_ms)) {
+        nus_notify_str("ERR bad_time\n");
+        ESP_LOGW(TAG, "TIME rejected: %s", arg);
+        return;
+    }
     nus_notify_str("OK\n");
-    ESP_LOGI(TAG, "TIME synced: unix=%lu tick=%lu offset=%ld",
-             unix_epoch, (unsigned long)current_tick_ms,
-             (long)state->latest.unix_offset);
+    ESP_LOGI(TAG, "TIME synced: unix_ms=%llu tick=%lu",
+             (unsigned long long)unix_ms, (unsigned long)rx_tick_ms);
 }
 
 static void handle_trip_marker(log_msg_type_t type)
@@ -335,6 +367,10 @@ static void handle_trip_marker(log_msg_type_t type)
         nus_notify_str("ERR no_logger\n");
         return;
     }
+    // Clear any rotate signal left over from an earlier TRIP_END whose wait
+    // timed out, so this wait pairs with *this* rotation and not a stale one.
+    if (type == LOG_MSG_TRIP_END) sd_logger_wait_rotate(0);
+
     log_msg_t msg = { .type = type };
     if (xQueueSend(log_queue, &msg, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGW(TAG, "Log queue full — trip marker dropped");
@@ -343,8 +379,8 @@ static void handle_trip_marker(log_msg_type_t type)
     }
     // Wait for sd_logger to finish closing the file and rotating the session
     // before responding OK. The phone then immediately syncs the new session.
-    if (type == LOG_MSG_TRIP_END) {
-        sd_logger_wait_rotate(2000);
+    if (type == LOG_MSG_TRIP_END && !sd_logger_wait_rotate(5000)) {
+        ESP_LOGW(TAG, "TRIP_END: session rotate not confirmed within 5s");
     }
     nus_notify_str("OK\n");
     ESP_LOGI(TAG, "Trip marker queued: %s",
@@ -455,7 +491,7 @@ static void handle_summary_command(uint32_t session_id)
     ESP_LOGI(TAG, "SUMMARY %04lu: %s", session_id, job_line);
 }
 
-static void dispatch_command(const char *cmd, uint16_t len)
+static void dispatch_command(const char *cmd, uint16_t len, uint32_t rx_tick_ms)
 {
     if (g_app_mode != APP_MODE_WEB_INTERFACE) {
         g_app_mode = APP_MODE_TELEMATICS;
@@ -465,7 +501,7 @@ static void dispatch_command(const char *cmd, uint16_t len)
     else if (sscanf(cmd, "SUMMARY %lu", &arg) == 1)    { handle_summary_command(arg);              }
     else if (sscanf(cmd, "GET %lu",     &arg) == 1)    { handle_get_command(arg);                  }
     else if (sscanf(cmd, "DONE %lu",    &arg) == 1)    { handle_done_command(arg);                 }
-    else if (sscanf(cmd, "TIME %lu",    &arg) == 1)    { handle_time_command(arg);                 }
+    else if (strncmp(cmd, "TIME ",      5) == 0)       { handle_time_command(cmd + 5, rx_tick_ms); }
     else if (strncmp(cmd, "TRIP_START", 10) == 0)      { handle_trip_marker(LOG_MSG_TRIP_START);   }
     else if (strncmp(cmd, "TRIP_END",   8) == 0)       { handle_trip_marker(LOG_MSG_TRIP_END);     }
     else if (strncmp(cmd, "STATUS",     6) == 0)       { handle_status_command();                  }
@@ -485,7 +521,7 @@ static int nus_rx_access_cb(uint16_t conn_hdl, uint16_t attr_handle,
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
 
     // This runs in NimBLE host task context — just copy data and post to queue
-    ble_cmd_t cmd = {0};
+    ble_cmd_t cmd = { .rx_tick_ms = vs_now_ms() };
     uint16_t om_len = OS_MBUF_PKTLEN(ctxt->om);
     if (om_len >= CMD_MAX_LEN) om_len = CMD_MAX_LEN - 1;
     ble_hs_mbuf_to_flat(ctxt->om, cmd.text, om_len, &cmd.len);
@@ -721,7 +757,7 @@ void ble_nus_task(void *pvParameters)
                              : pdMS_TO_TICKS(1000);
         if (xQueueReceive(cmd_queue, &cmd, timeout) == pdTRUE) {
             ESP_LOGI(TAG, "RX: [%s]", cmd.text);
-            dispatch_command(cmd.text, cmd.len);
+            dispatch_command(cmd.text, cmd.len, cmd.rx_tick_ms);
         } else if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
             if (g_app_mode == APP_MODE_DETECTING) {
                 uint32_t now_ms = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());

@@ -37,6 +37,7 @@ static const char *TAG = "CAN";
 
 // ── Internal frame type passed from ISR → task via queue ─────────────────────
 typedef struct {
+    int64_t  ts_us;     // esp_timer time at reception, captured in the ISR
     uint32_t id;
     uint8_t  dlc;
     uint8_t  data[8];
@@ -46,6 +47,8 @@ static twai_node_handle_t s_node        = NULL;
 static QueueHandle_t      s_rx_queue    = NULL;
 static QueueHandle_t      s_log_queue   = NULL;  // shared with sd_logger
 static volatile uint32_t  s_frame_count = 0;
+static volatile uint32_t  s_isr_drops   = 0;     // ISR → task queue full
+static volatile uint32_t  s_log_drops   = 0;     // task → SD logger queue full
 
 // ── TWAI bring-up ─────────────────────────────────────────────────────────────
 // Listen-only: used by the logging pipeline (can_rx_task, below). The
@@ -83,13 +86,14 @@ static bool IRAM_ATTR twai_rx_done_cb(twai_node_handle_t handle,
     if (twai_node_receive_from_isr(handle, &rx) != ESP_OK) return false;
 
     raw_frame_t f = {
-        .id  = rx.header.id,
-        .dlc = (uint8_t)(rx.header.dlc < 8 ? rx.header.dlc : 8),
+        .ts_us = esp_timer_get_time(),
+        .id    = rx.header.id,
+        .dlc   = (uint8_t)(rx.header.dlc < 8 ? rx.header.dlc : 8),
     };
     memcpy(f.data, buf, f.dlc);
 
     BaseType_t woken = pdFALSE;
-    xQueueSendFromISR(s_rx_queue, &f, &woken);
+    if (xQueueSendFromISR(s_rx_queue, &f, &woken) != pdTRUE) s_isr_drops++;
     return woken == pdTRUE;
 }
 
@@ -212,11 +216,13 @@ void can_rx_task(void *pvParameters)
     ESP_LOGI(TAG, "TWAI started, 500kbps listen-only");
 
     raw_frame_t f;
+    uint32_t    last_drop_report_ms = 0;
+    uint32_t    reported_log_drops  = 0;
 
     while (1) {
         if (xQueueReceive(s_rx_queue, &f, portMAX_DELAY) == pdTRUE) {
             s_frame_count++;
-            uint32_t tick_ms = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());
+            uint32_t tick_ms = (uint32_t)(f.ts_us / 1000);
 
             // Decode known IDs into vehicle state
             switch (f.id) {
@@ -250,7 +256,19 @@ void can_rx_task(void *pvParameters)
             };
             memcpy(raw_msg.frame.data, f.data, f.dlc);
             if (xQueueSend(s_log_queue, &raw_msg, 0) != pdTRUE) {
-                ESP_LOGW(TAG, "Log queue full, frame dropped");
+                s_log_drops++;
+            }
+
+            // Rate-limited drop report. This used to be an ESP_LOGW per dropped
+            // frame: at 115200 baud each line blocks this task for ~4 ms, so one
+            // full-queue moment cascaded into the ISR queue overflowing too.
+            if (s_log_drops != reported_log_drops &&
+                tick_ms - last_drop_report_ms >= 1000) {
+                ESP_LOGW(TAG, "Log queue full — %lu frames dropped (total %lu)",
+                         (unsigned long)(s_log_drops - reported_log_drops),
+                         (unsigned long)s_log_drops);
+                reported_log_drops  = s_log_drops;
+                last_drop_report_ms = tick_ms;
             }
         }
     }
@@ -258,4 +276,9 @@ void can_rx_task(void *pvParameters)
 
 uint32_t can_handler_frame_count(void) {
     return s_frame_count;
+}
+
+void can_handler_drop_counts(uint32_t *isr_drops, uint32_t *log_drops) {
+    if (isr_drops) *isr_drops = s_isr_drops;
+    if (log_drops) *log_drops = s_log_drops;
 }

@@ -21,6 +21,8 @@
 
 void     can_rx_task(void *pvParameters);
 uint32_t can_handler_frame_count(void);
+// Cumulative frames lost at the ISR→task queue and the task→SD-logger queue.
+void     can_handler_drop_counts(uint32_t *isr_drops, uint32_t *log_drops);
 
 // Brings up a listen-only (non-transmitting) TWAI node at 500kbps.
 // Used internally by can_rx_task(); exposed so other callers can query the

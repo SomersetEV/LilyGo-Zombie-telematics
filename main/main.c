@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 
 #include "can_handler.h"
@@ -57,8 +58,15 @@ static void start_logging_pipeline(void)
 {
     vehicle_state_init();
 
-    // Deep queue — raw CAN frames at full bus rate plus 1Hz snapshots
-    QueueHandle_t log_queue = xQueueCreate(512, sizeof(log_msg_t));
+    // Deep queue — this is the buffer that rides out SD-card write stalls (cards
+    // can pause for 100s of ms during internal garbage collection). 2048 x 24 B
+    // = 48 KB ≈ 0.5–1 s of a busy 500 kbps bus. Statically allocated so it
+    // can't fail on a fragmented heap (the linker checks it fits instead).
+    #define LOG_QUEUE_DEPTH 2048
+    static uint8_t       log_queue_storage[LOG_QUEUE_DEPTH * sizeof(log_msg_t)];
+    static StaticQueue_t log_queue_struct;
+    QueueHandle_t log_queue = xQueueCreateStatic(LOG_QUEUE_DEPTH, sizeof(log_msg_t),
+                                                 log_queue_storage, &log_queue_struct);
     configASSERT(log_queue);
 
     // Start tasks — CAN and SD writer pinned to Core 1, BLE on Core 0
@@ -114,5 +122,8 @@ void app_main(void)
         start_logging_pipeline();
     }
 
-    ESP_LOGI(TAG, "All tasks started");
+    vTaskDelay(pdMS_TO_TICKS(2000));   // let BLE / SD finish allocating
+    ESP_LOGI(TAG, "All tasks started — free heap %u B (min %u B)",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)esp_get_minimum_free_heap_size());
 }
