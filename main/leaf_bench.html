@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaf Bench</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--fg:#e6e8ec;--dim:#8a91a0;--ok:#2fbf71;--bad:#e5484d;--warn:#f5a524;--acc:#4c8dff}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
+header h1{font-size:17px;margin:0;font-weight:600}
+#link{margin-left:auto;font-size:12px;color:var(--dim)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--dim);margin-right:6px;vertical-align:middle}
+main{padding:12px;max-width:1100px;margin:0 auto;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+section.wide{grid-column:1/-1}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:0 0 10px;font-weight:600}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px}
+.kv div:nth-child(odd){color:var(--dim)}
+.kv div:nth-child(even){text-align:right;font-variant-numeric:tabular-nums}
+.check{display:grid;grid-template-columns:22px 1fr;gap:2px 8px;padding:7px 0;border-bottom:1px solid var(--line)}
+.check:last-child{border-bottom:0}
+.check .i{font-weight:700;text-align:center}
+.check .t{font-weight:500}
+.check .d{grid-column:2;color:var(--dim);font-size:12.5px}
+.pass .i{color:var(--ok)}.fail .i{color:var(--bad)}.warn .i{color:var(--warn)}.idle .i{color:var(--dim)}
+.seg{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+button{font:inherit;background:#232834;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer}
+button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+button:active{transform:translateY(1px)}
+p.note{color:var(--dim);font-size:12.5px;margin:6px 0 0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+td.bytes{font-family:ui-monospace,Menlo,Consolas,monospace}
+td.bytes span{padding:0 2px;border-radius:3px}
+td.bytes span.c{background:#5a4410;color:#ffd27a}
+.stale td{color:var(--dim)}
+.tag{font-size:11px;padding:1px 6px;border-radius:9px;background:#232834;color:var(--dim)}
+.tag.ok{background:#173a28;color:var(--ok)}.tag.bad{background:#3d1a1c;color:var(--bad)}.tag.warn{background:#3d2e10;color:var(--warn)}
+.scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>Leaf Bench</h1><span class="tag" id="vcmtag">VCM off</span>
+  <div id="link"><span class="dot" id="linkdot"></span><span id="linktxt">connecting…</span></div>
+</header>
+<main>
+  <section class="wide">
+    <h2>Checklist</h2>
+    <div id="checks"></div>
+  </section>
+
+  <section>
+    <h2>Inverter</h2>
+    <div class="kv" id="inv"></div>
+  </section>
+
+  <section>
+    <h2>PDM / charge port</h2>
+    <div class="kv" id="pdm"></div>
+  </section>
+
+  <section>
+    <h2>CAN bus (LilyGo)</h2>
+    <div class="kv" id="bus"></div>
+  </section>
+
+  <section>
+    <h2>VCM emulation</h2>
+    <div class="seg" id="vcmbtns">
+      <button data-m="0">Off</button>
+      <button data-m="1">Idle (key on)</button>
+      <button data-m="2">Charge handshake</button>
+    </div>
+    <p class="note" id="vcmnote"></p>
+    <p class="note">Never requests torque and always commands 0&nbsp;kW charge power. Resets to Off on every reboot.
+      Don't use while another VCU (e.g. a ZombieVerter) is on the same bus.</p>
+  </section>
+
+  <section class="wide">
+    <h2>All CAN IDs received <span class="tag" id="idcount"></span></h2>
+    <div class="seg">
+      <button id="clear">Clear counters</button>
+      <button id="dl">Download capture (SavvyCAN CSV)</button>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>ID</th><th>What</th><th>Data (changing bytes highlighted)</th><th>Hz</th><th>Count</th><th>Last</th></tr></thead>
+      <tbody id="ids"></tbody>
+    </table></div>
+    <p class="note">Only frames from other nodes appear here: the LilyGo's own emulation frames are not echoed back.
+      If VCM/LBC IDs show up, something else on the bus is sending them.</p>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const hex = (v, w) => v.toString(16).toUpperCase().padStart(w, '0');
+const NAMES = {
+  0x1DA: 'Inverter: DC volts, RPM, status',
+  0x55A: 'Inverter: motor/inverter temps',
+  0x390: 'PDM: OBC status (PP, CP, AC)',
+  0x393: 'PDM: OBC status 2',
+  0x679: 'PDM: wake on plug-in',
+  0x11A: 'VCM: shifter/system state',
+  0x1D4: 'VCM: torque request',
+  0x1F2: 'VCM: charge/DC-DC command',
+  0x50B: 'VCM: wake/sleep',
+  0x1DB: 'LBC: battery V/I/status',
+  0x1DC: 'LBC: power limits',
+  0x55B: 'LBC: SOC',
+  0x59E: 'LBC: capacity',
+  0x5BC: 'LBC: capacity/GIDs',
+};
+const FOREIGN_VCM = [0x11A, 0x1D4, 0x1F2, 0x50B, 0x1DB, 0x1DC];
+const VCM_NOTES = [
+  'Listening only. The LilyGo still ACKs frames, so the inverter and PDM see a working bus, but nothing is sent.',
+  'Sends the VCM/LBC frames a ZombieVerter sends with the key on: Park, HV off, 0 Nm, 0 kW. Use this to check the inverter is reading the bus.',
+  'Sends the charge-mode frames (Park, car off, charge requested at 0 kW). The PDM may close S2 and the EVSE may then close its contactor and put AC on the PDM input. Use only with the AC side wired safely.',
+];
+
+let prevTxOk = null, lastOk = 0, mode = -1;
+
+function fresh(age, ms) { return age >= 0 && age < ms; }
+function ago(age) {
+  if (age < 0) return 'never';
+  if (age < 1000) return age + ' ms';
+  if (age < 120000) return (age / 1000).toFixed(1) + ' s';
+  return Math.round(age / 60000) + ' min';
+}
+function kv(el, rows) { el.innerHTML = rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join(''); }
+function tag(text, cls) { return `<span class="tag ${cls || ''}">${text}</span>`; }
+
+function plugText(p) {
+  if (p === 0) return 'no plug';
+  if (p === 4) return 'plug in (16 A cable)';
+  if (p === 8) return 'plug in (32 A cable)';
+  return 'raw 0x' + hex(p, 1);
+}
+function acText(a) { return ['none', '~110 V', '~230 V', 'raw 3'][a] || '?'; }
+
+function render(s) {
+  const ids = s.ids.slice().sort((a, b) => a.id - b.id);
+  const byId = {};
+  ids.forEach(f => { if (!f.x) byId[f.id] = f; });
+  const hz = id => byId[id] ? byId[id].hz : 0;
+
+  // ── VCM buttons ──
+  if (s.vcm !== mode) {
+    mode = s.vcm;
+    document.querySelectorAll('#vcmbtns button').forEach(b => b.classList.toggle('on', +b.dataset.m === mode));
+    $('vcmnote').textContent = VCM_NOTES[mode] || '';
+    $('vcmtag').textContent = ['VCM off', 'VCM idle', 'VCM charge'][mode];
+    $('vcmtag').className = 'tag ' + (mode ? 'warn' : '');
+  }
+
+  // ── cards ──
+  const inv = s.inv, pdm = s.pdm, bus = s.bus;
+  const invErr = (inv.status & 0xB0) !== 0;
+  kv($('inv'), [
+    ['0x1DA status', fresh(inv.age, 500) ? tag(hz(0x1DA) + ' Hz', 'ok') : tag(ago(inv.age), 'bad')],
+    ['0x55A temps', fresh(inv.tage, 1500) ? tag(hz(0x55A) + ' Hz', 'ok') : tag(ago(inv.tage), 'bad')],
+    ['DC bus voltage', inv.age >= 0 ? inv.volts.toFixed(1) + ' V' : '–'],
+    ['Motor speed', inv.age >= 0 ? (inv.rpm_ok ? inv.rpm + ' rpm' : 'n/a (0x7FFF)') : '–'],
+    ['Motor temp', inv.tage >= 0 ? inv.motor_c + ' °C' : '–'],
+    ['Inverter temp', inv.tage >= 0 ? inv.inv_c + ' °C' : '–'],
+    ['Status byte 6', inv.age >= 0 ? '0x' + hex(inv.status, 2) + ' ' + (invErr ? tag('error bits set', 'bad') : tag('no error bits', 'ok')) : '–'],
+  ]);
+  const kw = pdm.avail / 10;
+  kv($('pdm'), [
+    ['0x390 status', fresh(pdm.age, 500) ? tag(hz(0x390) + ' Hz', 'ok') : tag(ago(pdm.age), 'bad')],
+    ['0x393 status', fresh(pdm.age393, 500) ? tag(hz(0x393) + ' Hz', 'ok') : tag(ago(pdm.age393), pdm.age393 < 0 ? '' : 'bad')],
+    ['PP (proximity)', pdm.age >= 0 ? plugText(pdm.plug) : '–'],
+    ['CP (pilot) available', pdm.age >= 0 ? kw.toFixed(1) + ' kW ≈ ' + (pdm.avail / 2.25).toFixed(0) + ' A' : '–'],
+    ['AC input', pdm.age >= 0 ? acText(pdm.ac) : '–'],
+    ['Charging power', pdm.age >= 0 ? (pdm.act / 10).toFixed(1) + ' kW' : '–'],
+    ['0x679 wake', pdm.wakes ? pdm.wakes + '×, last ' + ago(pdm.wage) + ' ago' : 'not seen'],
+  ]);
+  const stCls = bus.state === 'error-active' ? 'ok' : (bus.state === 'bus-off' ? 'bad' : 'warn');
+  kv($('bus'), [
+    ['Controller state', tag(bus.state, stCls)],
+    ['Frames received', bus.rx + ' (' + bus.fps + '/s)'],
+    ['TX acked / failed', bus.tx_ok + ' / ' + bus.tx_fail],
+    ['TX queue full (not sent)', bus.tx_full],
+    ['TEC / REC', bus.tec + ' / ' + bus.rec],
+    ['Bus errors', bus.bus_err],
+    ['RX dropped / bus-off recoveries', bus.rx_drop + ' / ' + bus.recover],
+    ['Uptime / free heap', ago(s.up_ms) + ' / ' + Math.round(s.heap / 1024) + ' kB'],
+  ]);
+
+  // ── checklist ──
+  const C = [];
+  const add = (st, t, d) => C.push(`<div class="check ${st}"><div class="i">${{pass:'✓',fail:'✗',warn:'!',idle:'–'}[st]}</div><div class="t">${t}</div><div class="d">${d}</div></div>`);
+
+  if (bus.state === 'bus-off') add('fail', 'CAN bus', 'Controller went bus-off: check CAN-H/CAN-L aren\'t swapped, ~60 Ω between them with everything off, and common ground.');
+  else if (bus.fps > 0 && bus.state === 'error-active') add('pass', 'CAN bus', bus.fps + ' frames/s, no errors.');
+  else if (bus.fps > 0) add('warn', 'CAN bus', 'Frames arriving but controller is ' + bus.state + ' (TEC ' + bus.tec + ', REC ' + bus.rec + '): check termination and wiring.');
+  else add('fail', 'CAN bus', 'Nothing received. Check the inverter/PDM have 12 V and an ignition (IGN) feed, CAN-H/L wiring, and termination.');
+
+  const foreign = FOREIGN_VCM.filter(id => byId[id] && fresh(byId[id].age, 1000));
+  if (foreign.length) add(mode ? 'fail' : 'warn', 'Other VCU on the bus', 'Seeing ' + foreign.map(i => '0x' + hex(i, 3)).join(', ') + ' from another node.' + (mode ? ' Turn emulation Off: two VCMs will fight.' : ''));
+
+  if (fresh(inv.age, 500)) add('pass', 'Inverter is transmitting', '0x1DA at ' + hz(0x1DA) + ' Hz (normally ~100 Hz). DC bus ' + inv.volts.toFixed(1) + ' V.');
+  else add('fail', 'Inverter is transmitting', inv.age < 0 ? '0x1DA never seen. The inverter needs 12 V and its IGN input to be live.' : '0x1DA stopped ' + ago(inv.age) + ' ago.');
+
+  if (fresh(inv.tage, 1500)) {
+    const ok = [inv.motor_c, inv.inv_c].every(t => t > -30 && t < 80);
+    add(ok ? 'pass' : 'warn', 'Inverter temperature sensors', 'Motor ' + inv.motor_c + ' °C, inverter ' + inv.inv_c + ' °C' + (ok ? ' (plausible).' : ': outside the expected bench range, check sensor/connector.'));
+  } else add(inv.tage < 0 ? 'idle' : 'fail', 'Inverter temperature sensors', '0x55A ' + (inv.tage < 0 ? 'not seen yet.' : 'stopped ' + ago(inv.tage) + ' ago.'));
+
+  const txMoving = prevTxOk !== null && bus.tx_ok > prevTxOk;
+  prevTxOk = bus.tx_ok;
+  if (!mode) add('idle', 'Inverter is receiving', 'Turn VCM emulation to Idle, then watch the inverter status byte: it should react within a second, and flip back when you turn emulation Off.');
+  else if (!txMoving) add('fail', 'Inverter is receiving', 'Emulation is on but no frames are being acknowledged (' + bus.tx_full + ' could not be queued). Nothing else is ACKing on the bus.');
+  else if (!fresh(inv.age, 500)) add('warn', 'Inverter is receiving', 'Our frames are ACKed (so another node is listening) but the inverter is not transmitting.');
+  else add(invErr ? 'warn' : 'pass', 'Inverter is receiving', 'Our VCM frames are ACKed; inverter status 0x' + hex(inv.status, 2) + (invErr ? ' still has error bits set.' : ' shows no error bits.') + ' Compare with emulation Off.');
+
+  if (fresh(pdm.age, 500)) add('pass', 'PDM is transmitting', '0x390 at ' + hz(0x390) + ' Hz (normally ~10 Hz).');
+  else add('fail', 'PDM is transmitting', pdm.age < 0 ? '0x390 never seen. The PDM needs 12 V and IGN (or an EVSE plug-in to wake it).' : '0x390 stopped ' + ago(pdm.age) + ' ago.');
+
+  if (pdm.age < 0) add('idle', 'PP: plug detected', 'Waiting for PDM.');
+  else if (pdm.plug === 4 || pdm.plug === 8) add('pass', 'PP: plug detected', plugText(pdm.plug) + '.');
+  else if (pdm.plug === 0) add('idle', 'PP: plug detected', 'No plug. Insert the charge connector (or a PP test resistor) and this should change.');
+  else add('warn', 'PP: plug detected', 'Unexpected PP value ' + plugText(pdm.plug) + '.');
+
+  if (pdm.age < 0) add('idle', 'CP: EVSE pilot', 'Waiting for PDM.');
+  else if (pdm.avail > 0) add('pass', 'CP: EVSE pilot', 'PDM reports ' + kw.toFixed(1) + ' kW available (≈ ' + (pdm.avail / 2.25).toFixed(0) + ' A from the pilot duty cycle).');
+  else if (pdm.plug === 4 || pdm.plug === 8) add('fail', 'CP: EVSE pilot', 'Plug detected but 0 kW available: the PDM is not seeing a pilot PWM. Check the EVSE is powered and the CP pin.');
+  else add('idle', 'CP: EVSE pilot', 'Needs an EVSE (or pilot simulator) plugged in.');
+
+  if (pdm.wakes) add('pass', 'PDM plug-in wake (0x679)', 'Seen ' + pdm.wakes + '×, last ' + ago(pdm.wage) + ' ago.');
+  else add('idle', 'PDM plug-in wake (0x679)', 'Sent once when an EVSE plug goes in.');
+
+  if (pdm.ac) add('pass', 'AC input to PDM', acText(pdm.ac) + ' detected.');
+  else add('idle', 'AC input to PDM', 'Only once the EVSE closes its contactor (try "Charge handshake").');
+
+  $('checks').innerHTML = C.join('');
+
+  // ── ID table ──
+  $('idcount').textContent = ids.length + ' IDs';
+  $('ids').innerHTML = ids.map(f => {
+    const bytes = [];
+    for (let i = 0; i < f.d.length / 2; i++) bytes.push(`<span class="${(f.chg >> i) & 1 ? 'c' : ''}">${f.d.substr(i * 2, 2)}</span>`);
+    const name = f.x ? '' : (NAMES[f.id] || '');
+    return `<tr class="${f.age > 2000 ? 'stale' : ''}"><td class="bytes">${f.x ? hex(f.id, 8) : hex(f.id, 3)}</td><td>${name}</td>` +
+      `<td class="bytes">${bytes.join(' ')}</td><td class="num">${f.hz}</td><td class="num">${f.n}</td><td class="num">${ago(f.age)}</td></tr>`;
+  }).join('');
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    render(await r.json());
+    lastOk = Date.now();
+    $('linkdot').style.background = 'var(--ok)';
+    $('linktxt').textContent = 'live';
+  } catch (e) {
+    if (Date.now() - lastOk > 2000) {
+      $('linkdot').style.background = 'var(--bad)';
+      $('linktxt').textContent = 'no connection to LilyGo';
+    }
+  }
+  setTimeout(poll, 500);
+}
+
+document.querySelectorAll('#vcmbtns button').forEach(b => b.onclick = async () => {
+  const m = +b.dataset.m;
+  if (m === 2 && !confirm('Charge handshake may cause the EVSE to put AC on the PDM input. Continue?')) return;
+  await fetch('/api/vcm?mode=' + m);
+  mode = -1;
+});
+$('clear').onclick = () => fetch('/api/clear');
+$('dl').onclick = () => { location.href = '/api/trace.csv'; };
+poll();
+</script>
+</body>
+</html>

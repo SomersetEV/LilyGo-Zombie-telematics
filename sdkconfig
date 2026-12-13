@@ -692,6 +692,13 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# SomersetEV Telematics
+#
+# default:
+CONFIG_LEAF_BENCH_MODE=y
+# end of SomersetEV Telematics
+
+#
 # Compiler options
 #
 # default:

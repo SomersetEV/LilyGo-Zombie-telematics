@@ -8,7 +8,9 @@ idf_component_register(
         "web_interface.c"
         "oi_can.c"
         "oi_json.c"
+        "leaf_bench.c"
     INCLUDE_DIRS "."
+    EMBED_TXTFILES "leaf_bench.html"
     REQUIRES
         driver
         esp_driver_twai

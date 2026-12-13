@@ -1,0 +1,15 @@
+menu "SomersetEV Telematics"
+
+    config LEAF_BENCH_MODE
+        bool "Leaf bench-test firmware (inverter + PDM dashboard over WiFi)"
+        default y
+        help
+            Boot straight into the Nissan Leaf bench tester instead of the
+            BLE/SD logging pipeline: WiFi access point "LeafBench"
+            (password "leafbench"), dashboard at http://192.168.4.1/,
+            CAN at 500 kbit/s in normal (ACKing) mode, optional VCM/LBC
+            emulation that never requests torque or charge power.
+            See LEAF_BENCH.md. Turn this off to build the normal
+            telematics logger.
+
+endmenu

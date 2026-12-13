@@ -29,6 +29,15 @@
 #include "web_interface.h"
 #include "oi_can.h"
 #include "nvs.h"
+#include "leaf_bench.h"
+
+// Kconfig bools are undefined when off; turn it into a 0/1 so the branch in
+// app_main() is ordinary C and both pipelines keep compiling.
+#ifdef CONFIG_LEAF_BENCH_MODE
+#define LEAF_BENCH_MODE 1
+#else
+#define LEAF_BENCH_MODE 0
+#endif
 
 static const char *TAG = "MAIN";
 
@@ -113,6 +122,16 @@ void app_main(void)
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
         nvs_flash_init();
+    }
+
+    if (LEAF_BENCH_MODE) {
+        // Bench-test build: no BLE, no SD logging — WiFi dashboard only.
+        ESP_LOGW(TAG, "Leaf bench-test firmware (CONFIG_LEAF_BENCH_MODE)");
+        ESP_ERROR_CHECK(leaf_bench_start());
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        ESP_LOGI(TAG, "Leaf bench running — free heap %u B",
+                 (unsigned)esp_get_free_heap_size());
+        return;
     }
 
     boot_mode_t mode = read_and_clear_boot_mode();

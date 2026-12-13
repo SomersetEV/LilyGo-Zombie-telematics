@@ -2,6 +2,10 @@
 
 ESP32-based CAN bus data logger for Zombie based EV tractor conversions, built on the [LILYGO T-CAN485](http://www.lilygo.cc) development board.
 
+> **This branch builds the Leaf bench tester by default.** It is a WiFi dashboard for checking a
+> 2013–2017 Nissan Leaf inverter + PDM on the bench. See [LEAF_BENCH.md](LEAF_BENCH.md). Turn off
+> `CONFIG_LEAF_BENCH_MODE` in menuconfig to build the telematics logger described below.
+
 ## Overview
 
 This firmware runs on the ESP32 inside the T-CAN485 and sits on the vehicle CAN bus in listen-only mode, recording data from all major EV drivetrain components to an SD card. A companion Android app connects over BLE to mark trip boundaries and download session data.
